@@ -61,6 +61,7 @@ candle = { git = "https://github.com/huggingface/candle", rev = "638102398225195
 candle-nn = { git = "https://github.com/huggingface/candle", rev = "6381023982251959a2c9bab7378b3013304e192b", package = "candle-nn" }
 candle-transformers = { git = "https://github.com/huggingface/candle", rev = "6381023982251959a2c9bab7378b3013304e192b", package = "candle-transformers" }
 candle-flash-attn = { git = "https://github.com/huggingface/candle", rev = "6381023982251959a2c9bab7378b3013304e192b", package = "candle-flash-attn" }
+utoipa-swagger-ui = { path = "vendor/utoipa-swagger-ui" }
 
 [profile.release]
 debug = 0
