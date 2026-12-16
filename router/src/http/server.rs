@@ -20,7 +20,6 @@ use axum::http::HeaderValue;
 use axum::http::{Method, StatusCode};
 use axum::routing::{get, post};
 use axum::{http, Json, Router};
-use axum_tracing_opentelemetry::middleware::OtelAxumLayer;
 use base64::prelude::BASE64_STANDARD;
 use base64::Engine;
 use futures::future::join_all;
@@ -109,7 +108,7 @@ async fn predict(
 ) -> Result<(HeaderMap, Json<PredictResponse>), (StatusCode, Json<ErrorResponse>)> {
     let span = tracing::Span::current();
     if let Some(context) = context {
-        span.set_parent(context);
+        let _ = span.set_parent(context);
     }
 
     let start_time = Instant::now();
@@ -310,7 +309,7 @@ async fn rerank(
 ) -> Result<(HeaderMap, Json<RerankResponse>), (StatusCode, Json<ErrorResponse>)> {
     let span = tracing::Span::current();
     if let Some(context) = context {
-        span.set_parent(context);
+        let _ = span.set_parent(context);
     }
 
     let start_time = Instant::now();
@@ -589,7 +588,7 @@ async fn embed(
 ) -> Result<(HeaderMap, Json<EmbedResponse>), (StatusCode, Json<ErrorResponse>)> {
     let span = tracing::Span::current();
     if let Some(context) = context {
-        span.set_parent(context);
+        let _ = span.set_parent(context);
     }
 
     let start_time = Instant::now();
@@ -769,7 +768,7 @@ async fn embed_sparse(
 ) -> Result<(HeaderMap, Json<EmbedSparseResponse>), (StatusCode, Json<ErrorResponse>)> {
     let span = tracing::Span::current();
     if let Some(context) = context {
-        span.set_parent(context);
+        let _ = span.set_parent(context);
     }
 
     let start_time = Instant::now();
@@ -956,7 +955,7 @@ async fn embed_all(
 ) -> Result<(HeaderMap, Json<EmbedAllResponse>), (StatusCode, Json<ErrorResponse>)> {
     let span = tracing::Span::current();
     if let Some(context) = context {
-        span.set_parent(context);
+        let _ = span.set_parent(context);
     }
 
     let start_time = Instant::now();
@@ -1148,7 +1147,7 @@ async fn openai_embed(
 
     let span = tracing::Span::current();
     if let Some(context) = context {
-        span.set_parent(context);
+        let _ = span.set_parent(context);
     }
 
     // NOTE: Validation of `model` won't fail for the time being given that Text Embeddings
@@ -1869,7 +1868,7 @@ pub async fn run(
         .layer(Extension(infer))
         .layer(Extension(info))
         .layer(Extension(prom_handle.clone()))
-        .layer(OtelAxumLayer::default())
+        .layer(axum::middleware::from_fn(logging::http::otel_server_span))
         .layer(axum::middleware::from_fn(
             logging::http::trace_context_middleware,
         ))

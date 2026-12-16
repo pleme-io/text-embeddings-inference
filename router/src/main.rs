@@ -1,6 +1,5 @@
 use anyhow::Result;
 use clap::Parser;
-use opentelemetry::global;
 use veil::Redact;
 
 use text_embeddings_backend::{DType, OtlpProtocol};
@@ -225,7 +224,7 @@ async fn main() -> Result<()> {
     let args: Args = Args::parse();
 
     // Initialize logging and telemetry
-    let global_tracer = text_embeddings_router::init_logging(
+    let tracer_provider = text_embeddings_router::init_logging(
         args.otlp_endpoint.as_ref(),
         args.otlp_service_name.clone(),
         args.otlp_protocol,
@@ -291,9 +290,8 @@ async fn main() -> Result<()> {
     )
     .await?;
 
-    if global_tracer {
-        // Shutdown tracer
-        global::shutdown_tracer_provider();
+    if let Some(tracer_provider) = tracer_provider {
+        let _ = tracer_provider.shutdown();
     }
     Ok(())
 }

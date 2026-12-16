@@ -1,4 +1,4 @@
-use super::{otlp_exporter, JsonWithTraceIds, OtlpProtocol};
+use super::{otlp_exporter, DispatchSlot, JsonWithTraceIds, OtlpProtocol};
 use hyper::service::{make_service_fn, service_fn};
 use hyper::{Body, Response, Server};
 use opentelemetry::trace::{
@@ -11,8 +11,11 @@ use opentelemetry_proto::tonic::collector::trace::v1::{
     ExportTraceServiceRequest, ExportTraceServiceResponse,
 };
 use opentelemetry_proto::tonic::common::v1::any_value::Value;
-use opentelemetry_sdk::{trace, Resource};
-use prost::Message;
+use opentelemetry_sdk::trace::span_processor_with_async_runtime::BatchSpanProcessor;
+use opentelemetry_sdk::trace::{IdGenerator, SdkTracerProvider};
+use opentelemetry_sdk::Resource;
+use prost14::Message;
+use tonic14 as tonic;
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::io;
@@ -20,6 +23,7 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
+use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use tokio_rustls::{rustls, TlsAcceptor};
 use tokio_stream::wrappers::TcpListenerStream;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
@@ -27,6 +31,19 @@ use tracing_subscriber::layer::SubscriberExt;
 
 const TRACE_ID: [u8; 16] = [0x12; 16];
 const SPAN_ID: [u8; 8] = [0x34; 8];
+#[derive(Debug)]
+struct FixedIds;
+
+impl IdGenerator for FixedIds {
+    fn new_trace_id(&self) -> TraceId {
+        TraceId::from_bytes(TRACE_ID)
+    }
+
+    fn new_span_id(&self) -> SpanId {
+        SpanId::from_bytes(SPAN_ID)
+    }
+}
+
 const TEST_CASE: &str = "TEI_OTLP_TEST_CASE";
 const TLS_DIRECTORY: &str = "TEI_OTLP_TEST_TLS_DIRECTORY";
 
@@ -211,32 +228,27 @@ async fn receive_http(
 }
 
 async fn export_span(endpoint: &str, protocol: OtlpProtocol) {
-    let exporter = otlp_exporter(endpoint, protocol)
-        .unwrap()
-        .build_span_exporter()
-        .unwrap();
-    let provider = trace::TracerProvider::builder()
-        .with_config(
-            trace::config().with_resource(Resource::new(vec![KeyValue::new(
-                "service.name",
-                "tei-export-test",
-            )])),
+    let exporter = otlp_exporter(endpoint, protocol).unwrap();
+    let provider = SdkTracerProvider::builder()
+        .with_resource(
+            Resource::builder()
+                .with_attributes([KeyValue::new("service.name", "tei-export-test")])
+                .build(),
         )
-        .with_batch_exporter(exporter, opentelemetry_sdk::runtime::Tokio)
+        .with_id_generator(FixedIds)
+        .with_span_processor(
+            BatchSpanProcessor::builder(exporter, opentelemetry_sdk::runtime::Tokio).build(),
+        )
         .build();
     let tracer = provider.tracer("tei-export-test");
     tracer
         .span_builder("embedding-request")
-        .with_trace_id(TraceId::from_bytes(TRACE_ID))
-        .with_span_id(SpanId::from_bytes(SPAN_ID))
         .start(&tracer)
         .end();
     drop(tracer);
     // Flush and shutdown are blocking; the runtime must keep driving the exporter.
     tokio::task::spawn_blocking(move || {
-        for result in provider.force_flush() {
-            result.unwrap();
-        }
+        provider.force_flush().unwrap();
         drop(provider);
     })
     .await
@@ -330,12 +342,16 @@ async fn check_http(case: &str, listener: std::net::TcpListener) {
 
 async fn check_https(case: &str) {
     let directory = std::path::PathBuf::from(std::env::var_os(TLS_DIRECTORY).unwrap());
-    let certificate =
-        rustls::Certificate(std::fs::read(directory.join("certificate.der")).unwrap());
-    let private_key = rustls::PrivateKey(std::fs::read(directory.join("key.der")).unwrap());
-    let config = rustls::ServerConfig::builder()
-        .with_safe_defaults()
-        .with_no_client_auth()
+    let certificate = CertificateDer::from(std::fs::read(directory.join("certificate.der")).unwrap());
+    let private_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+        std::fs::read(directory.join("key.der")).unwrap(),
+    ));
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
         .with_single_cert(vec![certificate], private_key)
         .unwrap();
     let acceptor = TlsAcceptor::from(Arc::new(config));
@@ -427,18 +443,21 @@ impl io::Write for Buffer {
 fn capture_logs(f: impl FnOnce()) -> Vec<serde_json::Value> {
     let buffer = Buffer::default();
     let writer = buffer.clone();
+    let dispatch_slot = DispatchSlot::default();
+    let format_slot = dispatch_slot.clone();
     // The tracer only keeps a weak reference to its provider, so the provider must
     // live until the end of the test or every generated id is zero
-    let provider = opentelemetry_sdk::trace::TracerProvider::builder().build();
+    let provider = SdkTracerProvider::builder().build();
     let tracer = provider.tracer("test");
     let subscriber = tracing_subscriber::registry()
         .with(
             tracing_subscriber::fmt::layer()
                 .json()
                 .flatten_event(true)
-                .map_event_format(JsonWithTraceIds)
+                .map_event_format(move |format| JsonWithTraceIds(format, format_slot))
                 .with_writer(move || writer.clone()),
         )
+        .with(dispatch_slot)
         .with(tracing_opentelemetry::layer().with_tracer(tracer));
 
     tracing::subscriber::with_default(subscriber, f);
@@ -485,7 +504,7 @@ fn json_logs_use_trace_id_of_remote_parent() {
     );
     let logs = capture_logs(|| {
         let span = tracing::info_span!("request");
-        span.set_parent(Context::new().with_remote_span_context(remote));
+        let _ = span.set_parent(Context::new().with_remote_span_context(remote));
         let _guard = span.enter();
         tracing::info!("inside span");
     });
